@@ -1,3 +1,13 @@
+const http = require('http');
+const port = process.env.PORT || 3000;
+
+http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('Bot is running!\n');
+}).listen(port, () => {
+  console.log(`Server mendengarkan di port ${port}`);
+});
+
 console.log("START");
 const { Telegraf } = require('telegraf');
 const fs = require('fs');
