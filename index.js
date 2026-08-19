@@ -1,13 +1,3 @@
-const http = require('http');
-const port = process.env.PORT || 3000;
-
-http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end('Bot is running!\n');
-}).listen(port, () => {
-  console.log(`Server mendengarkan di port ${port}`);
-});
-
 console.log("START");
 const { Telegraf } = require('telegraf');
 const fs = require('fs');
@@ -35,6 +25,7 @@ const {
     handlePair,
     handleCekbio,
     handleCekBioFile,
+    checkActiveCekbioSession,
     handleFix,
     handleLogout,
     handleAddKey,
@@ -705,6 +696,43 @@ bot.on('text', async (ctx, next) => {
     return;
   }
 
+  // ─────────────────────────────────────────────────────────────────────────────
+  // H-pre. Tombol "📱 Cek Nomor" (Cekbio) → CEK SESSION AKTIF DULU sebelum minta nomor
+  //   Bot harus memastikan ada sender (session WhatsApp) aktif sebelum meminta user
+  //   mengirim nomor. Jika tidak ada session aktif, bot langsung memberi tahu user
+  //   untuk menghubungkan WA — tanpa meminta nomor terlebih dahulu.
+  // ─────────────────────────────────────────────────────────────────────────────
+  if (inputText === '📱 Cek Nomor') {
+    if (!(await isAllowed(ctx, userId))) return;
+
+    await clearPreviousNotification(ctx, userData);
+
+    // Cek premium expired otomatis
+    checkPremiumExpired(userId);
+    userData = getUser(userId);
+
+    // === PENGECEKAN SESSION AKTIF TERLEBIH DAHULU ===
+    const sessionCheck = await checkActiveCekbioSession(ctx, userId);
+    if (!sessionCheck.active) {
+      // Tidak ada session aktif → pesan sudah dikirim oleh checkActiveCekbioSession.
+      // Reset state agar tidak menunggu input nomor.
+      delete userState[userId];
+      userData.current_state = null;
+      saveUser(userData);
+      return;
+    }
+
+    // Session aktif → baru minta user kirim nomor & set state
+    const instructionMsg = BUTTON_MESSAGE_MAP['📱 Cek Nomor'];
+    const sentMsg = await ctx.reply(instructionMsg, { parse_mode: 'Markdown' });
+
+    userState[userId] = { step: 'awaiting_bio_numbers' };
+    userData.current_state = 'awaiting_bio_numbers';
+    userData.last_menu_message_id = sentMsg.message_id;
+    saveUser(userData);
+    return;
+  }
+
   // ─────────────────────────────────────────────────────────────────────
   // H. Navigasi tombol menu → set state & tampilkan instruksi
   // ─────────────────────────────────────────────────────────────────────
@@ -908,27 +936,43 @@ bot.on('text', async (ctx, next) => {
   // ─────────────────────────────────────────────────────────────────────
   if (inputText === '📁 Cek File') {
     if (!(await isAllowed(ctx, userId))) return;
-    
+
+    await clearPreviousNotification(ctx, userData);
+
+    // Cek premium expired otomatis
+    checkPremiumExpired(userId);
+    userData = getUser(userId);
+
+    // === PENGECEKAN SESSION AKTIF TERLEBIH DAHULU ===
+    // Bot harus memastikan ada sender (session WhatsApp) aktif sebelum meminta user
+    // mengirim file. Jika tidak ada session aktif, bot langsung memberi tahu user
+    // untuk menghubungkan WA — tanpa meminta file terlebih dahulu.
+    const sessionCheck = await checkActiveCekbioSession(ctx, userId);
+    if (!sessionCheck.active) {
+      // Tidak ada session aktif → pesan sudah dikirim oleh checkActiveCekbioSession.
+      delete userState[userId];
+      userData.current_state = null;
+      saveUser(userData);
+      return;
+    }
+
     const messageObj = ctx.message;
-    
+
     // Jika user mereply ke pesan yang berisi file document
     if (messageObj && messageObj.reply_to_message && messageObj.reply_to_message.document) {
-      await clearPreviousNotification(ctx, userData);
       userData.current_state = null;
       saveUser(userData);
       return await handleCekBioFile(ctx);
     } else {
-      await clearPreviousNotification(ctx, userData);
-      
       // Tampilkan submenu Cek File dengan tombol Kembali
       const submenuButtons = buildSubmenuKeyboard([]);
       const submenuMarkup = buildReplyKeyboard(submenuButtons);
-      
+
       const sentMsg = await ctx.reply(
-        '📁 *Fitur Cek Bio Via File*\n\nSilakan **kirim file** (TXT/CSV/XLSX) berisi daftar nomor Anda, lalu **reply/balas file tersebut**.', 
+        '📁 *Fitur Cek Bio Via File*\n\nSilakan **kirim file** (TXT/CSV/XLSX) berisi daftar nomor Anda, lalu **reply/balas file tersebut**.',
         { parse_mode: 'Markdown', ...submenuMarkup }
       );
-      
+
       userState[userId] = { step: 'awaiting_bio_file' };
       userData.current_state = 'awaiting_bio_file';
       userData.last_menu_message_id = sentMsg.message_id;
@@ -1058,3 +1102,4 @@ startBot();
 // Enable graceful stop (Bagus untuk menjaga performa bot)
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
+
