@@ -1,0 +1,101 @@
+=========================================================================
+
+.env.example  —  Contoh konfigurasi OTP Fix Bot
+
+=========================================================================
+
+Salin file ini menjadi `.env` dan isi nilainya:
+
+cp .env.example .env
+
+
+
+Nilai yang ditandai [WAJIB] harus diisi, atau bot akan gagal start.
+
+Nilai yang ditandai [OPSIONAL] punya default dan boleh dikosongkan.
+
+=========================================================================
+
+-------------------------------------------------------------------------
+
+TELEGRAM  [WAJIB]
+
+-------------------------------------------------------------------------
+
+Token bot Telegram dari @BotFather.
+
+Cara dapat: chat @BotFather -> /newbot -> salin token.
+
+TELEGRAM_BOT_TOKEN=8062195740:AAHU-VLBL5VYtnah8NjQMtm2fFZ0_e5-o2c
+
+
+-------------------------------------------------------------------------
+
+OWNER (admin bot)  [OPSIONAL tapi SANGAT DISARANKAN]
+
+-------------------------------------------------------------------------
+
+ID Telegram user yang berhak mengakses menu owner (Set to, Info Email).
+
+Bot auto-detect: jika yang /start adalah owner, menu lengkap muncul.
+
+Jika tidak di-set, menu owner tidak akan muncul untuk siapapun.
+
+
+
+Cara dapat ID: forward pesan Anda ke @userinfobot.
+
+Multiple owner dipisah koma.
+
+OWNER_ID=
+
+Contoh:  OWNER_ID=123456789
+
+OWNER_ID=6761165616
+
+-------------------------------------------------------------------------
+
+RESEND (pengirim email)  [WAJIB]
+
+-------------------------------------------------------------------------
+
+API key dari https://resend.com/api-keys
+
+RESEND_API_KEY=re_a4URHiRg_7y9btYkDu8zaimecEcDLbXdT
+
+
+Domain pengirim yang sudah diverifikasi di Resend (catch-all Cloudflare).
+
+Default: moramails.my.id
+
+SENDER_DOMAIN=moramails.my.id
+
+
+-------------------------------------------------------------------------
+
+EMAIL TUJUAN WHATSAPP SUPPORT  [OPSIONAL]
+
+-------------------------------------------------------------------------
+
+Alamat email tujuan penerima email banding.
+
+Bisa diubah saat runtime lewat menu Owner "📨 Set to".
+
+Default: android@support.whatsapp.com
+
+WHATSAPP_SUPPORT_EMAIL=support@support.whatsapp.com
+
+
+-------------------------------------------------------------------------
+
+MONITORING BALASAN EMAIL  [OPSIONAL]
+
+-------------------------------------------------------------------------
+
+Mode deteksi balasan dari WhatsApp Support:
+
+- mock     : tanpa deteksi nyata (untuk testing). Default.
+
+- webhook  : HTTP endpoint menerima notifikasi forwarding.
+
+- polling  : cek Gmail utama secara periodik (butuh google
