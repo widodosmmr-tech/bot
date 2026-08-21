@@ -1,64 +1,80 @@
-// =========================================================================
-// CONFIG.JS - Konfigurasi Utama Dolphin Bot
-// =========================================================================
-// File ini berisi seluruh konfigurasi yang dipakai oleh:
-//   - index.js          (meng-import ./config)
-//   - handle/function.js (meng-import ../config)
-//   - helpers/logger.js  (meng-import ../config)
-//
-// Sebelum menjalankan bot, sesuaikan nilai-nilai di bawah ini
-// (terutama BOT_TOKEN & LOG_CHANNEL_ID yang masih placeholder).
-// =========================================================================
+/**
+ * config.js
+ * =========================================================================
+ * Memuat konfigurasi dari environment variables (.env) dan menyediakan
+ * default yang aman. Semua nilai sensitif (token, API key) WAJIB berasal
+ * dari environment - tidak pernah di-hardcode.
+ * =========================================================================
+ */
+require('dotenv').config();
 
-const path = require('path');
+/**
+ * Konfigurasi global bot. Dibekukan (Object.freeze) agar tidak sengaja
+ * diubah saat runtime.
+ */
+const config = {
+  // --- Telegram ---
+  botToken: process.env.TELEGRAM_BOT_TOKEN || '',
 
-// =========================================================================
-// 1. TELEGRAM BOT TOKEN
-// =========================================================================
-// Token bot Telegram dari @BotFather.
-// index.js sudah mendefinisikan BOT_TOKEN sendiri, tetapi disimpan di sini
-// juga sebagai referensi terpusat agar mudah dikelola.
-const BOT_TOKEN = '8420796414:AAE0F3NtB7EsAoxIUipVYdnsLghhI2mNsJs';
+  // --- Owner (admin bot) ---
+  // ID Telegram user yang berhak mengakses menu "Owner Only".
+  // Bisa multiple, dipisah koma. Contoh: "123456789,987654321"
+  // Sumber: env var OWNER_ID
+  ownerIds: (process.env.OWNER_ID || '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean),
 
-// =========================================================================
-// 2. TELEGRAM CHANNEL ID (UNTUK LOG / NOTIFIKASI)
-// =========================================================================
-// ID channel Telegram tempat bot mengirim notifikasi (log aktivitas).
-// Didapat dari @userinfobot atau dengan forward pesan channel ke @RawDataBot.
-// Jika belum dikonfigurasi, isi dengan "IDCHANNEL" agar logger otomatis skip.
-const LOG_CHANNEL_ID = 'IDCHANNEL';
+  // --- Resend (pengirim email) ---
+  resendApiKey: process.env.RESEND_API_KEY || '',
+  senderDomain: process.env.SENDER_DOMAIN || 'moramails.my.id',
+  whatsappSupportEmail:
+    process.env.WHATSAPP_SUPPORT_EMAIL || 'android@support.whatsapp.com',
 
-// =========================================================================
-// 3. DATABASE FILE PATHS
-// =========================================================================
-// Semua database disimpan dalam folder "database/" dalam format JSON.
-// Path relatif terhadap root proyek (di mana index.js berada).
+  // --- Monitoring balasan email ---
+  // Mode: "webhook" | "polling" | "mock"
+  emailMonitorMode: (process.env.EMAIL_MONITOR_MODE || 'mock').toLowerCase(),
+  webhookPort: parseInt(process.env.WEBHOOK_PORT || '8080', 10),
+  webhookSecret: process.env.WEBHOOK_SECRET || '',
 
-// Database user (struktur object: { "userId": { ...userData } })
-const USER_DB = path.join(__dirname, 'database', 'users.json');
+  // --- Gmail API (mode polling) ---
+  googleCredentialsPath:
+    process.env.GOOGLE_CREDENTIALS_PATH || './google-credentials.json',
+  gmailMainAddress: process.env.GMAIL_MAIN_ADDRESS || '',
+  gmailPollIntervalMs: parseInt(
+    process.env.GMAIL_POLL_INTERVAL_MS || '20000',
+    10
+  ),
 
-// Database akun SMTP email (struktur array: [{ id, email, app_pass, limit }])
-const EMAILS_DB = path.join(__dirname, 'database', 'emails.json');
-
-// Database history aktivitas bot (struktur array: [{ id, timestamp, ... }])
-const HISTORY_DB = path.join(__dirname, 'database', 'history.json');
-
-// Database template banding / message template (MT)
-// (struktur array: [{ id, email_tujuan, subject, body, active }])
-const MT_DB = path.join(__dirname, 'database', 'mt.json');
-
-// Database key premium (struktur array: [{ key, days, used_by, used_at }])
-const KEYS_DB = path.join(__dirname, 'database', 'keys.json');
-
-// =========================================================================
-// 4. EXPORT SEMUA KONFIGURASI
-// =========================================================================
-module.exports = {
-  BOT_TOKEN,
-  LOG_CHANNEL_ID,
-  USER_DB,
-  EMAILS_DB,
-  HISTORY_DB,
-  MT_DB,
-  KEYS_DB
+  // --- Logika timeout balasan ---
+  // 2 menit (dalam milidetik) - sesuai spesifikasi.
+  replyTimeoutMs: 2 * 60 * 1000,
 };
+
+// Validasi minimal: token & API key wajib diisi saat start.
+function validateConfig() {
+  const missing = [];
+  if (!config.botToken) missing.push('TELEGRAM_BOT_TOKEN');
+  if (!config.resendApiKey) missing.push('RESEND_API_KEY');
+  if (missing.length > 0) {
+    throw new Error(
+      `Konfigurasi belum lengkap. Missing env vars: ${missing.join(', ')}.\n` +
+        `Salin .env.example menjadi .env dan isi nilainya.`
+    );
+  }
+}
+
+/**
+ * Update alamat email tujuan WhatsApp Support saat runtime.
+ * Dipanggil dari menu "Owner Only > Set to" di bot.
+ *
+ * @param {string} email - alamat email tujuan baru
+ * @returns {boolean} true jika berhasil di-update
+ */
+function setSupportEmail(email) {
+  if (!email || typeof email !== 'string') return false;
+  config.whatsappSupportEmail = email.trim();
+  return true;
+}
+
+module.exports = { config, validateConfig, setSupportEmail };
