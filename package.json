@@ -21,6 +21,7 @@
   "dependencies": {
     "dotenv": "^16.4.5",
     "grammy": "^1.30.0",
+    "libphonenumber-js": "^1.13.11",
     "resend": "^4.0.0"
   }
 }
