@@ -1,33 +1,33 @@
 /**
  * index.js  —  MAIN ENTRY POINT
  * =========================================================================
- * Telegram bot (grammY) untuk mengirim email banding OTP WhatsApp via Resend.
+ * Telegram bot (grammY) untuk mengirim email banding OTP WhatsApp.
+ *
+ * DUA METODE PENIRIMAN:
+ *   Metode 1 — Resend (lama)  : generate alamat acak @<domain>, kirim via
+ *                                Resend SDK. Butuh RESEND_API_KEY.
+ *   Metode 2 — SMTP (baru)    : kirim via akun email sungguhan (Gmail,
+ *                                Yahoo, Zoho, Outlook OAuth2) yang didaftarkan
+ *                                owner. Setiap sender hanya boleh kirim 1x/24 jam
+ *                                (cooldown). Jika tidak ada sender free -> bot
+ *                                merespon "Sender tidak ada saat ini, tunggu
+ *                                hingga cooldown."
  *
  * ALUR UTAMA:
- *   /start  ->  AUTO-DETECT role berdasarkan config.ownerIds:
- *     - OWNER       -> menu lengkap: 🛠️ Fix | 💎 Beli Premium | 📨 Set to | ℹ️ Info Email
+ *   /start  ->  AUTO-DETECT role:
+ *     - OWNER       -> menu lengkap: 🛠️ Fix | 💎 Beli Premium | 📨 Set to | 📨 Kelola Sender | ℹ️ Info Email
  *     - USER BIASA  -> menu user:    🛠️ Fix | 💎 Beli Premium
- *     (Tidak ada tombol "Owner Only" — menu owner muncul otomatis bila
- *      yang start adalah owner.)
  *
- *   User klik "🛠️ Fix"
- *     -> state = AWAITING_NUMBER, minta user kirim nomor WhatsApp
- *   User kirim nomor WA
- *     -> validasi nomor
- *     -> pilih template email random (5 pilihan, bahasa Inggris)
- *     -> sisipkan Support Info (text.txt) ke body, CCode & pn = nomor user
- *     -> generate alamat pengirim acak: user.<rand>@<domain>
- *     -> kirim email via Resend SDK (BUKAN SIMULASI) ke config.whatsappSupportEmail
- *     -> state = AWAITING_REPLY, mulai monitoring balasan (timeout 2 menit)
- *   Balasan terdeteksi
- *     -> "Berhasil, silahkan coba login kembali."
- *   Timeout 2 menit tanpa balasan
- *     -> "Silahkan ulangi kembali." + reset state
+ *   User klik "🛠️ Fix" -> minta nomor WA -> state AWAITING_NUMBER
+ *   User kirim nomor -> validasi -> state AWAITING_METHOD
+ *     -> Tampilkan 2 tombol: "Metode 1 (Resend)" | "Metode 2 (SMTP)"
+ *   User pilih metode:
+ *     - Metode 1: generate fromEmail -> sendAppealEmail (Resend)
+ *     - Metode 2: getAvailableSender() dari DB -> sendViaSMTP -> markSent
+ *                 Jika tidak ada free -> "Sender tidak ada saat ini, tunggu cooldown"
  *
- *   Owner klik "📨 Set to"
- *     -> state = AWAITING_SET_TO, minta owner kirim alamat email tujuan baru
- *   Owner kirim email baru
- *     -> validasi format -> update config.whatsappSupportEmail (runtime)
+ *   Owner klik "📨 Kelola Sender" -> sub-menu: Tambah Sender | Lihat Sender | Hapus Sender
+ *     - Tambah Sender: pilih provider (Gmail/Yahoo/Zoho/Outlook) -> email -> credential
  * =========================================================================
  */
 
@@ -44,6 +44,8 @@ const {
 const { pickRandomTemplate } = require('./templates');
 const { generateFromEmail } = require('./emailGenerator');
 const { sendAppealEmail } = require('./emailSender');
+const { sendViaSMTP, verifySMTP } = require('./smtpSender');
+const senderDb = require('./senderDb');
 const replyMonitor = require('./replyMonitor');
 
 // =========================================================================
@@ -56,16 +58,19 @@ try {
   process.exit(1);
 }
 
+// Muat database sender SMTP
+senderDb.setDbPath(config.senderDbPath);
+senderDb.load();
+
 // =========================================================================
 //  Inisialisasi bot grammY
 // =========================================================================
 const bot = new Bot(config.botToken);
 
 // =========================================================================
-//  Daftarkan callback replyMonitor -> fungsi yang mengirim pesan ke user
+//  Daftarkan callback replyMonitor
 // =========================================================================
 replyMonitor.setCallbacks({
-  // Saat balasan WhatsApp support diterima -> notifikasi sukses
   onReply: async (chatId) => {
     try {
       await bot.api.sendMessage(
@@ -78,12 +83,11 @@ replyMonitor.setCallbacks({
       console.error(`[bot] onReply: gagal kirim ke chatId=${chatId}:`, e.message);
     }
   },
-  // Saat timeout 2 menit tanpa balasan -> minta ulang
   onTimeout: async (chatId) => {
     try {
       await bot.api.sendMessage(
         chatId,
-        '⌛ Belum ada balasan. *Silahkan ulangi kembali.*',
+        '⏳ Belum ada balasan. *Silahkan ulangi kembali.*',
         { parse_mode: 'Markdown' }
       );
       console.log(`[bot] onTimeout: pesan timeout dikirim ke chatId=${chatId}`);
@@ -96,69 +100,37 @@ replyMonitor.setCallbacks({
 // =========================================================================
 //  HELPER: Validasi nomor WhatsApp
 // =========================================================================
-/**
- * Validasi nomor WhatsApp.
- * Aturan:
- *   - Hanya digit, boleh diawali tanda "+".
- *   - Panjang 8-15 digit (standar E.164 tanpa "+").
- *   - Akan di-normalisasi: buang "+" dan spasi/dash/kurung.
- *
- * @param {string} raw - input user
- * @returns {{ valid: boolean, normalized?: string, error?: string }}
- */
 function validateWhatsAppNumber(raw) {
   if (!raw || typeof raw !== 'string') {
     return { valid: false, error: 'Nomor tidak boleh kosong.' };
   }
-  // Buang karakter non-digit kecuali "+" di depan
   let cleaned = raw.trim().replace(/[^\d+]/g, '');
-  // Buang "+" di awal
   if (cleaned.startsWith('+')) cleaned = cleaned.substring(1);
-  // Pastikan hanya digit tersisa
   if (!/^\d+$/.test(cleaned)) {
     return { valid: false, error: 'Nomor hanya boleh berisi angka.' };
   }
-  // Panjang valid 8-15 digit
   if (cleaned.length < 8 || cleaned.length > 15) {
-    return {
-      valid: false,
-      error: 'Panjang nomor tidak valid (harus 8-15 digit).',
-    };
+    return { valid: false, error: 'Panjang nomor tidak valid (harus 8-15 digit).' };
   }
   return { valid: true, normalized: cleaned };
 }
 
 // =========================================================================
-//  HELPER: Cek apakah user adalah owner (admin bot)
+//  HELPER: Cek owner
 // =========================================================================
-/**
- * Cek apakah chatId user terdaftar di config.ownerIds.
- * Owner adalah satu-satunya yang bisa mengakses menu "Owner Only".
- *
- * @param {number|string} chatId
- * @returns {boolean}
- */
 function isOwner(chatId) {
   const id = String(chatId);
   return config.ownerIds.includes(id);
 }
 
 // =========================================================================
-//  HELPER: Validasi alamat email tujuan
+//  HELPER: Validasi email
 // =========================================================================
-/**
- * Validasi format alamat email tujuan (untuk menu "Set to").
- * Aturan: format RFC sederhana (user@domain.tld).
- *
- * @param {string} raw - input email dari owner
- * @returns {{ valid: boolean, email?: string, error?: string }}
- */
 function validateEmail(raw) {
   if (!raw || typeof raw !== 'string') {
     return { valid: false, error: 'Email tidak boleh kosong.' };
   }
   const email = raw.trim().toLowerCase();
-  // Regex email sederhana: user@domain.tld (domain minimal 2 char TLD)
   const emailRegex = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
   if (!emailRegex.test(email)) {
     return { valid: false, error: 'Format email tidak valid.' };
@@ -167,95 +139,149 @@ function validateEmail(raw) {
 }
 
 // =========================================================================
-//  HELPER: Bangun menu utama DINAMIS berdasarkan role (owner / user biasa)
+//  HELPER: Bangun menu utama DINAMIS berdasarkan role
 // =========================================================================
-/**
- * Bangun Reply Keyboard menu utama sesuai role user.
- *
- *  - OWNER  -> tampilkan SEMUA menu (menu user + menu owner):
- *      [ 🛠️ Fix ] [ 💎 Beli Premium ]
- *      [ 📨 Set to ] [ ℹ️ Info Email ]
- *
- *  - USER BIASA -> hanya menu user:
- *      [ 🛠️ Fix ] [ 💎 Beli Premium ]
- *
- * Auto-detect: tidak perlu tombol "Owner Only" lagi. Owner langsung
- * mendapat menu lengkap saat /start.
- *
- * @param {number|string} chatId
- * @returns {Keyboard} instance Keyboard grammY
- */
 function buildMainMenu(chatId) {
   const keyboard = new Keyboard();
 
-  // Baris 1: menu user (selalu tampil untuk semua orang)
+  // Baris 1: menu user (selalu tampil)
   keyboard.text('🛠️ Fix');
   keyboard.text('💎 Beli Premium');
 
-  // Baris 2: menu OWNER (hanya tampil jika yang akses adalah owner)
+  // Baris 2: menu OWNER
   if (isOwner(chatId)) {
     keyboard.row();
     keyboard.text('📨 Set to');
+    keyboard.text('📨 Kelola Sender');
+    keyboard.row();
     keyboard.text('ℹ️ Info Email');
   }
 
-  return keyboard.resized(); // auto-resize agar rapi di semua device
+  return keyboard.resized();
 }
 
 // =========================================================================
-//  COMMAND /start  —  menu DINAMIS sesuai role (auto-detect owner)
+//  HELPER: Bangun keyboard pilihan metode (inline)
 // =========================================================================
-//  - OWNER       -> menu lengkap (Fix, Beli Premium, Set to, Info Email)
-//  - USER BIASA  -> menu user saja (Fix, Beli Premium)
-//  Tidak ada tombol "Owner Only" — menu owner muncul otomatis bila yang
-//  start adalah owner (chatId terdaftar di config.ownerIds).
+function buildMethodKeyboard() {
+  const kb = new Keyboard();
+  kb.text('1️⃣ Metode 1 (Resend)');
+  kb.text('2️⃣ Metode 2 (SMTP)');
+  kb.row();
+  kb.text('🔙 Kembali');
+  return kb.resized();
+}
+
+// =========================================================================
+//  HELPER: Bangun keyboard pilihan provider SMTP (owner)
+// =========================================================================
+function buildProviderKeyboard() {
+  const kb = new Keyboard();
+  kb.text('🟦 Gmail');
+  kb.text('🟪 Yahoo');
+  kb.row();
+  kb.text('🟧 Zoho');
+  kb.text('🔵 Outlook');
+  kb.row();
+  kb.text('🔙 Batal');
+  return kb.resized();
+}
+
+// =========================================================================
+//  HELPER: Bangun keyboard menu Kelola Sender
+// =========================================================================
+function buildSenderMenuKeyboard() {
+  const kb = new Keyboard();
+  kb.text('➕ Tambah Sender');
+  kb.text('📋 Lihat Sender');
+  kb.row();
+  kb.text('🗑️ Hapus Sender');
+  kb.text('🔙 Menu Utama');
+  return kb.resized();
+}
+
+// =========================================================================
+//  HELPER: Kirim email & mulai monitoring (dipakai kedua metode)
+// =========================================================================
+async function doSendAndMonitor(ctx, { whatsappNumber, tpl, sendFn, methodLabel }) {
+  const chatId = ctx.chat.id;
+  await ctx.reply('⏳ Sedang mengirim email banding, mohon tunggu...');
+
+  const sendResult = await sendFn();
+
+  if (!sendResult.success) {
+    await ctx.reply(
+      `❌ Gagal mengirim email banding (${methodLabel}).\nError: ${sendResult.error}\n\n` +
+        `Silahkan coba lagi dengan menekan *🛠️ Fix*.`,
+      { parse_mode: 'Markdown' }
+    );
+    resetSession(chatId);
+    setState(chatId, STATES.AWAITING_NUMBER);
+    return;
+  }
+
+  setState(chatId, STATES.AWAITING_REPLY, {
+    whatsappNumber,
+    sentAt: Date.now(),
+    lastTemplateIndex: tpl.index,
+    method: methodLabel,
+  });
+
+  await ctx.reply(
+    `✅ Email banding telah dikirim ke WhatsApp Support via ${methodLabel}.\n\n` +
+      `📬 Menunggu balasan... (timeout 2 menit)`,
+    { parse_mode: 'Markdown' }
+  );
+
+  console.log(
+    `[bot] Email terkirim (${methodLabel}): chatId=${chatId}, number=${whatsappNumber}, ` +
+      `template=#${tpl.index}, id=${sendResult.id || '-'}`
+  );
+
+  replyMonitor
+    .startMonitoring({ chatId, fromEmail: null })
+    .catch((e) => console.error('[bot] startMonitoring error:', e));
+}
+
+// =========================================================================
+//  COMMAND /start
 // =========================================================================
 bot.command('start', async (ctx) => {
   const chatId = ctx.chat.id;
-  // Reset state user yang sudah ada (mulai baru)
   resetSession(chatId);
 
-  // Bangun keyboard sesuai role
   const keyboard = buildMainMenu(chatId);
   const owner = isOwner(chatId);
 
   if (owner) {
-    // Pesan khusus owner: tampilkan info email tujuan saat ini
+    const smtpCount = senderDb.count();
     await ctx.reply(
       '👋 Selamat datang kembali, *Owner*! 👑\n\n' +
-        'Bot ini akan mengirim email banding ke WhatsApp Support untuk ' +
-        'masalah *tidak bisa meminta kode OTP*.\n\n' +
-        `📧 Email tujuan saat ini: \`${config.whatsappSupportEmail}\`\n\n` +
-        'Menu lengkap tersedia di bawah:\n' +
-        '• *🛠️ Fix* — kirim email banding\n' +
-        '• *💎 Beli Premium* — info langganan premium\n' +
-        '• *📨 Set to* — ganti alamat email tujuan penerima\n' +
-        '• *ℹ️ Info Email* — cek email tujuan saat ini',
-      {
-        parse_mode: 'Markdown',
-        reply_markup: keyboard,
-      }
+        'Bot ini mengirim email banding ke WhatsApp Support untuk masalah *tidak bisa meminta kode OTP*.\n\n' +
+        `📧 Email tujuan saat ini: \`${config.whatsappSupportEmail}\`\n` +
+        `📨 Sender SMTP terdaftar: ${smtpCount} akun\n\n` +
+        'Menu lengkap:\n' +
+        '• *🛠️ Fix* — kirim email banding (pilih metode)\n' +
+        '• *💎 Beli Premium* — info langganan\n' +
+        '• *📨 Set to* — ganti email tujuan penerima\n' +
+        '• *📨 Kelola Sender* — tambah/lihat/hapus akun SMTP\n' +
+        '• *ℹ️ Info Email* — cek info email tujuan & sender',
+      { parse_mode: 'Markdown', reply_markup: keyboard }
     );
   } else {
-    // Pesan untuk user biasa: hanya menu user
     await ctx.reply(
       '👋 Selamat datang di *OTP Fix Bot*!\n\n' +
-        'Bot ini akan mengirim email banding ke WhatsApp Support untuk ' +
-        'masalah *tidak bisa meminta kode OTP*.\n\n' +
+        'Bot ini mengirim email banding ke WhatsApp Support untuk masalah *tidak bisa meminta kode OTP*.\n\n' +
         'Klik tombol *🛠️ Fix* di bawah untuk memulai.',
-      {
-        parse_mode: 'Markdown',
-        reply_markup: keyboard,
-      }
+      { parse_mode: 'Markdown', reply_markup: keyboard }
     );
   }
 });
 
 // =========================================================================
-//  HANDLER TOMBOL "🛠️ Fix"  ->  state = AWAITING_NUMBER
+//  HANDLER "🛠️ Fix" -> state AWAITING_NUMBER
 // =========================================================================
 bot.hears('🛠️ Fix', async (ctx) => {
-  // Pastikan state bersih
   resetSession(ctx.chat.id);
   setState(ctx.chat.id, STATES.AWAITING_NUMBER);
 
@@ -266,12 +292,11 @@ bot.hears('🛠️ Fix', async (ctx) => {
 });
 
 // =========================================================================
-//  HANDLER TOMBOL "💎 Beli Premium"  ->  info langganan premium (menu user)
+//  HANDLER "💎 Beli Premium"
 // =========================================================================
 bot.hears('💎 Beli Premium', async (ctx) => {
   const chatId = ctx.chat.id;
   resetSession(chatId);
-
   await ctx.reply(
     '💎 *Beli Premium*\n\n' +
       'Dapatkan akses penuh tanpa batas:\n' +
@@ -285,217 +310,508 @@ bot.hears('💎 Beli Premium', async (ctx) => {
 });
 
 // =========================================================================
-//  HANDLER TOMBOL "ℹ️ Info Email"  ->  tampilkan email tujuan saat ini (owner)
+//  HANDLER "ℹ️ Info Email"
 // =========================================================================
 bot.hears('ℹ️ Info Email', async (ctx) => {
   const chatId = ctx.chat.id;
-
-  // Pengaman: walau tombol hanya muncul untuk owner, tetap validasi
   if (!isOwner(chatId)) {
     await ctx.reply('⛔ Menu ini khusus *Owner*.', {
-      parse_mode: 'Markdown',
-      reply_markup: buildMainMenu(chatId),
+      parse_mode: 'Markdown', reply_markup: buildMainMenu(chatId),
     });
     return;
   }
-
   resetSession(chatId);
 
+  const senders = senderDb.listSenders();
+  let senderInfo;
+  if (senders.length === 0) {
+    senderInfo = 'Belum ada sender SMTP terdaftar.\nGunakan *📨 Kelola Sender* untuk menambah.';
+  } else {
+    const lines = senders.map((s, i) => {
+      const status = s.free ? '✅ Free' : `⏳ Cooldown ${senderDb.formatDuration(s.remainingCooldownMs)}`;
+      return `${i + 1}. [${s.provider}] ${s.email} — ${status} (terkirim ${s.sentCount}x)`;
+    });
+    senderInfo = lines.join('\n');
+  }
+
   await ctx.reply(
-    'ℹ️ *Info Email Tujuan*\n\n' +
-      `📧 Email tujuan saat ini: \`${config.whatsappSupportEmail}\`\n\n` +
-      'Semua email banding akan dikirim ke alamat di atas.\n' +
-      'Gunakan *📨 Set to* untuk mengganti alamat tujuan.',
+    'ℹ️ *Info Email & Sender*\n\n' +
+      `📧 Email tujuan: \`${config.whatsappSupportEmail}\`\n\n` +
+      `📨 Daftar Sender SMTP (${senders.length}):\n${senderInfo}`,
     { parse_mode: 'Markdown', reply_markup: buildMainMenu(chatId) }
   );
 });
 
 // =========================================================================
-//  HANDLER TOMBOL "📨 Set to"  ->  minta input email tujuan baru (owner)
+//  HANDLER "📨 Set to" -> ganti email tujuan
 // =========================================================================
 bot.hears('📨 Set to', async (ctx) => {
   const chatId = ctx.chat.id;
-
   if (!isOwner(chatId)) {
     await ctx.reply('⛔ Menu ini khusus *Owner*.', { parse_mode: 'Markdown' });
     return;
   }
-
   setState(chatId, STATES.AWAITING_SET_TO);
-
   await ctx.reply(
     '📨 *Set To — Ganti Email Tujuan*\n\n' +
       `Email tujuan saat ini: \`${config.whatsappSupportEmail}\`\n\n` +
-      'Silahkan kirim *alamat email baru* yang ingin dijadikan tujuan ' +
-      'penerima email banding (contoh: support@whatsapp.com).\n\n' +
+      'Silahkan kirim *alamat email baru* tujuan penerima (contoh: support@whatsapp.com).\n\n' +
       'Kirim /cancel untuk membatalkan.',
     { parse_mode: 'Markdown' }
   );
 });
 
 // =========================================================================
-//  HANDLER TOMBOL "🔙 Kembali"  ->  kembali ke menu utama (fallback)
+//  HANDLER "📨 Kelola Sender" -> sub-menu owner
 // =========================================================================
-//  Catatan: tombol ini tidak lagi ditampilkan di menu utama (menu owner
-//  sekarang langsung menyatu di menu utama via buildMainMenu). Handler ini
-//  dipertahankan untuk user yang keyboard-nya masih menyimpan tombol lama.
+bot.hears('📨 Kelola Sender', async (ctx) => {
+  const chatId = ctx.chat.id;
+  if (!isOwner(chatId)) {
+    await ctx.reply('⛔ Menu ini khusus *Owner*.', { parse_mode: 'Markdown' });
+    return;
+  }
+  resetSession(chatId);
+  await ctx.reply(
+    '📨 *Kelola Sender SMTP*\n\n' +
+      'Pilih aksi:\n' +
+      '• *➕ Tambah Sender* — daftarkan akun email pengirim baru\n' +
+      '• *📋 Lihat Sender* — lihat daftar sender & status cooldown\n' +
+      '• *🗑️ Hapus Sender* — hapus sender dari database',
+    { parse_mode: 'Markdown', reply_markup: buildSenderMenuKeyboard() }
+  );
+});
+
 // =========================================================================
-bot.hears('🔙 Kembali', async (ctx) => {
+//  HANDLER sub-menu Kelola Sender
+// =========================================================================
+bot.hears('➕ Tambah Sender', async (ctx) => {
+  const chatId = ctx.chat.id;
+  if (!isOwner(chatId)) return;
+  setState(chatId, STATES.AWAITING_SMTP_PROVIDER);
+  await ctx.reply(
+    '➕ *Tambah Sender*\n\n' +
+      'Pilih provider email:\n' +
+      '• *🟦 Gmail* — app password (smtp.gmail.com)\n' +
+      '• *🟪 Yahoo* — app password (smtp.mail.yahoo.com)\n' +
+      '• *🟧 Zoho* — app password (smtp.zoho.com)\n' +
+      '• *🔵 Outlook* — OAuth 2.0 refresh token (smtp.office365.com)',
+    { parse_mode: 'Markdown', reply_markup: buildProviderKeyboard() }
+  );
+});
+
+bot.hears('📋 Lihat Sender', async (ctx) => {
+  const chatId = ctx.chat.id;
+  if (!isOwner(chatId)) return;
+  resetSession(chatId);
+  const senders = senderDb.listSenders();
+  if (senders.length === 0) {
+    await ctx.reply(
+      '📋 *Daftar Sender SMTP*\n\n' +
+        '📭 Belum ada sender terdaftar.\n\n' +
+        'SMTP saat ini *belum di-set*. User yang memilih Metode 2 akan ' +
+        'melihat pesan "SMTP belum di-set".\n\n' +
+        'Tambah sender via *➕ Tambah Sender*.',
+      { parse_mode: 'Markdown', reply_markup: buildSenderMenuKeyboard() }
+    );
+    return;
+  }
+  const lines = senders.map((s, i) => {
+    const status = s.free ? '✅ Free' : `⏳ Cooldown ${senderDb.formatDuration(s.remainingCooldownMs)}`;
+    return `${i + 1}. [${s.provider}] ${s.email}\n   ${status} | terkirim ${s.sentCount}x | cred: ${s.credentialMasked}\n   ID: \`${s.id}\``;
+  });
+  await ctx.reply(
+    '📋 *Daftar Sender SMTP*\n\n' + lines.join('\n\n'),
+    { parse_mode: 'Markdown', reply_markup: buildSenderMenuKeyboard() }
+  );
+});
+
+bot.hears('🗑️ Hapus Sender', async (ctx) => {
+  const chatId = ctx.chat.id;
+  if (!isOwner(chatId)) return;
+  const senders = senderDb.listSenders();
+  if (senders.length === 0) {
+    resetSession(chatId);
+    await ctx.reply(
+      '🗑️ Tidak ada sender untuk dihapus.',
+      { parse_mode: 'Markdown', reply_markup: buildSenderMenuKeyboard() }
+    );
+    return;
+  }
+  setState(chatId, STATES.AWAITING_SMTP_REMOVE);
+  const lines = senders.map((s, i) =>
+    `${i + 1}. [${s.provider}] ${s.email} (ID: \`${s.id}\`)`
+  );
+  await ctx.reply(
+    '🗑️ *Hapus Sender*\n\n' +
+      'Salin & kirim *ID* sender yang ingin dihapus:\n\n' +
+      lines.join('\n') +
+      '\n\nKirim /cancel untuk batal.',
+    { parse_mode: 'Markdown' }
+  );
+});
+
+// =========================================================================
+//  HANDLER pilihan provider saat Tambah Sender
+// =========================================================================
+const PROVIDER_MAP = {
+  '🟦 Gmail': senderDb.PROVIDERS.GMAIL,
+  '🟪 Yahoo': senderDb.PROVIDERS.YAHOO,
+  '🟧 Zoho': senderDb.PROVIDERS.ZOHO,
+  '🔵 Outlook': senderDb.PROVIDERS.OUTLOOK,
+};
+
+for (const [label, prov] of Object.entries(PROVIDER_MAP)) {
+  bot.hears(label, async (ctx) => {
+    const chatId = ctx.chat.id;
+    if (!isState(chatId, STATES.AWAITING_SMTP_PROVIDER)) return;
+    setState(chatId, STATES.AWAITING_SMTP_EMAIL, { smtpProvider: prov });
+
+    // Panduan credential spesifik per provider (ditampilkan setelah email diinput)
+    let credGuide;
+    if (prov === 'gmail') {
+      credGuide =
+        '🔑 *Format credential Gmail — App Password*\n\n' +
+        'Kirim *App Password* 16 karakter (tanpa spasi) dari Google.\n\n' +
+        'Cara dapatkan:\n' +
+        '1. Aktifkan 2-Step Verification di akun Google\n' +
+        '2. Buka https://myaccount.google.com/apppasswords\n' +
+        '3. Buat app password (pilih "Mail")\n' +
+        '4. Salin 16 huruf yang muncul\n\n' +
+        'Contoh input: `abcd efgh ijkl mnop`\n' +
+        '(boleh dengan atau tanpa spasi)';
+    } else if (prov === 'yahoo') {
+      credGuide =
+        '🔑 *Format credential Yahoo — App Password*\n\n' +
+        'Kirim *App Password* dari Yahoo Account Security.\n\n' +
+        'Cara dapatkan:\n' +
+        '1. Login ke https://login.yahoo.com/account/security\n' +
+        '2. Aktifkan Two-Step Verification\n' +
+        '3. Klik "Generate app password" → pilih "Other app"\n' +
+        '4. Salin password yang muncul\n\n' +
+        'Contoh input: `abcdefghijklmnop`';
+    } else if (prov === 'zoho') {
+      credGuide =
+        '🔑 *Format credential Zoho — App Password*\n\n' +
+        'Kirim *App Password* dari Zoho Mail.\n\n' +
+        'Cara dapatkan:\n' +
+        '1. Login ke https://accounts.zoho.com → Security\n' +
+        '2. Aktifkan MFA / Two-Factor Authentication\n' +
+        '3. Buka "App-specific Passwords" → Generate New\n' +
+        '4. Salin password yang muncul\n\n' +
+        'Contoh input: `abcdefghijklmnop`';
+    } else {
+      // Outlook — OAuth 2.0
+      credGuide =
+        '🔑 *Format credential Outlook — OAuth 2.0*\n\n' +
+        '⚠️ Outlook TIDAK menerima password biasa (basic auth sudah deprecated).\n' +
+        'Wajib OAuth 2.0 dengan refresh token.\n\n' +
+        'Dua cara input:\n\n' +
+        'CARA A — Kirim JSON lengkap (disarankan):\n' +
+        '```\n' +
+        '{"clientId":"ID-APP-AZURE","clientSecret":"SECRET-APP","refreshToken":"RT-XXXXX"}\n' +
+        '```\n\n' +
+        'CARA B — Kirim hanya refresh token (string):\n' +
+        '```\nRT-XXXXXXXXXXXXXXXXXX\n```\n' +
+        '(clientId & clientSecret diambil dari env OUTLOOK_CLIENT_ID/SECRET)\n\n' +
+        'Cara dapatkan (ringkas):\n' +
+        '1. Daftarkan app di https://portal.azure.com (App Registrations)\n' +
+        '2. Tambah API permission: Office 365 Exchange Online → ' +
+        'SMTP.Send (delegated) + offline_access\n' +
+        '3. Dapatkan authorization code via browser, lalu tukar dengan\n' +
+        '   refresh token (flow authorization code)\n' +
+        '4. Refresh token inilah yang diinput ke bot';
+    }
+    getSession(chatId).credGuide = credGuide;
+
+    await ctx.reply(
+      `✏️ Provider terpilih: *${label}*\n\n` +
+        'Sekarang kirim *alamat email* pengirim.\n\n' +
+        'Contoh:\n' +
+        (prov === 'gmail' ? '`myaccount@gmail.com`' :
+         prov === 'yahoo' ? '`myaccount@yahoo.com`' :
+         prov === 'zoho' ? '`myaccount@zoho.com`' :
+         '`myaccount@outlook.com`'),
+      { parse_mode: 'Markdown' }
+    );
+  });
+}
+
+// =========================================================================
+//  HANDLER "🔙 Kembali" / "🔙 Menu Utama" / "🔙 Batal"
+// =========================================================================
+bot.hears(['🔙 Kembali', '🔙 Menu Utama', '🔙 Batal'], async (ctx) => {
   const chatId = ctx.chat.id;
   resetSession(chatId);
-
   await ctx.reply('↩️ Kembali ke menu utama.', {
     reply_markup: buildMainMenu(chatId),
   });
 });
 
 // =========================================================================
-//  COMMAND /cancel  ->  batalkan aksi & reset ke menu utama
+//  HANDLER pilihan metode (saat state AWAITING_METHOD)
 // =========================================================================
-bot.command('cancel', async (ctx) => {
+bot.hears('1️⃣ Metode 1 (Resend)', async (ctx) => {
   const chatId = ctx.chat.id;
-  resetSession(chatId);
+  if (!isState(chatId, STATES.AWAITING_METHOD)) return;
+  const session = getSession(chatId);
+  const whatsappNumber = session.whatsappNumber;
+  if (!whatsappNumber) {
+    resetSession(chatId);
+    await ctx.reply('⚠️ Sesi kedaluwarsa. Silahkan mulai lagi dengan *🛠️ Fix*.', {
+      parse_mode: 'Markdown', reply_markup: buildMainMenu(chatId),
+    });
+    return;
+  }
 
-  await ctx.reply('❌ Aksi dibatalkan. Klik *🛠️ Fix* untuk memulai.', {
-    parse_mode: 'Markdown',
-    reply_markup: buildMainMenu(chatId),
+  if (!config.resendApiKey) {
+    await ctx.reply(
+      '⚠️ *Metode 1 (Resend) tidak aktif.*\nRESEND_API_KEY belum di-set oleh owner.\n\n' +
+        'Silahkan pilih *Metode 2 (SMTP)* atau hubungi owner.',
+      { parse_mode: 'Markdown', reply_markup: buildMethodKeyboard() }
+    );
+    return;
+  }
+
+  const tpl = pickRandomTemplate(whatsappNumber);
+  const fromEmail = generateFromEmail();
+
+  await doSendAndMonitor(ctx, {
+    whatsappNumber,
+    tpl,
+    methodLabel: 'Resend',
+    sendFn: () => sendAppealEmail({ from: fromEmail, subject: tpl.subject, body: tpl.body }),
+  });
+});
+
+bot.hears('2️⃣ Metode 2 (SMTP)', async (ctx) => {
+  const chatId = ctx.chat.id;
+  if (!isState(chatId, STATES.AWAITING_METHOD)) return;
+  const session = getSession(chatId);
+  const whatsappNumber = session.whatsappNumber;
+  if (!whatsappNumber) {
+    resetSession(chatId);
+    await ctx.reply('⚠️ Sesi kedaluwarsa. Silahkan mulai lagi dengan *🛠️ Fix*.', {
+      parse_mode: 'Markdown', reply_markup: buildMainMenu(chatId),
+    });
+    return;
+  }
+
+  // Cek sender free dari database
+  const { sender, reason, soonest, soonestRemaining } = senderDb.getAvailableSender();
+
+  if (!sender) {
+    if (reason === 'empty') {
+      // Belum ada sender sama sekali
+      await ctx.reply(
+        '📭 *SMTP belum di-set.*\n\n' +
+          'Belum ada akun email pengirim terdaftar di database.\n' +
+          'Owner perlu menambah sender via menu *📨 Kelola Sender* → *➕ Tambah Sender*.\n\n' +
+          'Atau sementara pakai *1️⃣ Metode 1 (Resend)*.',
+        { parse_mode: 'Markdown', reply_markup: buildMethodKeyboard() }
+      );
+    } else if (reason === 'cooldown' && soonest) {
+      // Semua sender sedang cooldown
+      const wait = senderDb.formatDuration(soonestRemaining);
+      await ctx.reply(
+        `⏳ *Sender tidak ada saat ini, tunggu hingga cooldown.*\n\n` +
+          `Semua sender sedang cooldown (1x kirim per 24 jam).\n` +
+          `Sender paling cepat free: [${soonest.provider}] ${soonest.email} dalam ~${wait}.\n\n` +
+          `Silahkan coba lagi nanti atau pilih *1️⃣ Metode 1 (Resend)*.`,
+        { parse_mode: 'Markdown', reply_markup: buildMethodKeyboard() }
+      );
+    } else {
+      // Fallback (jarang terjadi)
+      await ctx.reply(
+        '📭 *SMTP belum di-set atau tidak ada sender tersedia.*\n\n' +
+          'Owner dapat menambah sender via *📨 Kelola Sender*.',
+        { parse_mode: 'Markdown', reply_markup: buildMethodKeyboard() }
+      );
+    }
+    return; // tetap di AWAITING_METHOD, user bisa pilih metode lain
+  }
+
+  const tpl = pickRandomTemplate(whatsappNumber);
+
+  await doSendAndMonitor(ctx, {
+    whatsappNumber,
+    tpl,
+    methodLabel: `SMTP ${sender.provider} (${sender.email})`,
+    sendFn: async () => {
+      const result = await sendViaSMTP({
+        provider: sender.provider,
+        email: sender.email,
+        credential: sender.credential,
+        to: config.whatsappSupportEmail,
+        subject: tpl.subject,
+        body: tpl.body,
+        replyTo: sender.email,
+      });
+      // Jika sukses, tandai sender sudah kirim (cooldown 24 jam mulai)
+      if (result.success) {
+        senderDb.markSent(sender.id);
+      }
+      return result;
+    },
   });
 });
 
 // =========================================================================
-//  HANDLER NOMOR WHATSAPP  (saat state = AWAITING_NUMBER)
-//  validasi -> pilih template random -> generate from email -> kirim email
+//  COMMAND /cancel
+// =========================================================================
+bot.command('cancel', async (ctx) => {
+  const chatId = ctx.chat.id;
+  resetSession(chatId);
+  await ctx.reply('❌ Aksi dibatalkan. Klik *🛠️ Fix* untuk memulai.', {
+    parse_mode: 'Markdown', reply_markup: buildMainMenu(chatId),
+  });
+});
+
+// =========================================================================
+//  HANDLER pesan teks (state machine)
 // =========================================================================
 bot.on('message:text', async (ctx) => {
   const chatId = ctx.chat.id;
   const text = ctx.message.text || '';
 
-  // ---------------------------------------------------------------------
-  //  STATE AWAITING_SET_TO: owner mengirim alamat email tujuan baru
-  // ---------------------------------------------------------------------
+  // --- AWAITING_SET_TO: owner ganti email tujuan ---
   if (isState(chatId, STATES.AWAITING_SET_TO)) {
-    // Validasi format email
     const emailCheck = validateEmail(text);
     if (!emailCheck.valid) {
       await ctx.reply(
-        `⚠️ Email tidak valid: ${emailCheck.error}\n\n` +
-          'Silahkan kirim alamat email yang benar, atau /cancel untuk batal.',
+        `⚠️ Email tidak valid: ${emailCheck.error}\n\nSilahkan kirim alamat email yang benar, atau /cancel untuk batal.`,
         { parse_mode: 'Markdown' }
       );
-      return; // tetap di AWAITING_SET_TO, owner bisa kirim ulang
+      return;
     }
-
-    // Update alamat email tujuan di config (runtime)
     const newEmail = emailCheck.email;
     const updated = setSupportEmail(newEmail);
-
     if (!updated) {
+      await ctx.reply('❌ Gagal mengupdate email tujuan. Silahkan coba lagi atau /cancel.', {
+        parse_mode: 'Markdown' });
+      return;
+    }
+    resetSession(chatId);
+    await ctx.reply(
+      `✅ Email tujuan berhasil diubah!\n\n📧 Email tujuan baru: \`${config.whatsappSupportEmail}\``,
+      { parse_mode: 'Markdown', reply_markup: buildMainMenu(chatId) }
+    );
+    console.log(`[bot] Owner (chatId=${chatId}) mengubah email tujuan -> ${config.whatsappSupportEmail}`);
+    return;
+  }
+
+  // --- AWAITING_SMTP_EMAIL: owner input email sender ---
+  if (isState(chatId, STATES.AWAITING_SMTP_EMAIL)) {
+    const emailCheck = validateEmail(text);
+    if (!emailCheck.valid) {
       await ctx.reply(
-        '❌ Gagal mengupdate email tujuan. Silahkan coba lagi atau /cancel.',
+        `⚠️ ${emailCheck.error}\n\nSilahkan kirim alamat email yang benar, atau /cancel untuk batal.`,
+        { parse_mode: 'Markdown' }
+      );
+      return;
+    }
+    setState(chatId, STATES.AWAITING_SMTP_CRED, { smtpEmail: emailCheck.email });
+    const session = getSession(chatId);
+    await ctx.reply(
+      session.credGuide || '🔑 Kirim *credential* (app password atau refresh token) untuk email ini.',
+      { parse_mode: 'Markdown' }
+    );
+    return;
+  }
+
+  // --- AWAITING_SMTP_CRED: owner input credential ---
+  if (isState(chatId, STATES.AWAITING_SMTP_CRED)) {
+    const session = getSession(chatId);
+    const provider = session.smtpProvider;
+    const email = session.smtpEmail;
+    const credential = text.trim();
+    if (!credential) {
+      await ctx.reply('⚠️ Credential tidak boleh kosong. Kirim app password / refresh token, atau /cancel.', {
+        parse_mode: 'Markdown' });
+      return;
+    }
+
+    // Tambah ke database
+    const result = senderDb.addSender({ provider, email, credential });
+    if (!result.success) {
+      await ctx.reply(
+        `❌ Gagal menambah sender: ${result.error}\n\nSilahkan coba lagi atau /cancel.`,
         { parse_mode: 'Markdown' }
       );
       return;
     }
 
-    // Reset state & kembali ke menu utama (dengan menu owner)
     resetSession(chatId);
-
     await ctx.reply(
-      `✅ Email tujuan berhasil diubah!\n\n` +
-        `📧 Email tujuan baru: \`${config.whatsappSupportEmail}\`\n\n` +
-        'Semua email banding selanjutnya akan dikirim ke alamat ini.',
-      { parse_mode: 'Markdown', reply_markup: buildMainMenu(chatId) }
+      `✅ Sender berhasil ditambahkan!\n\n` +
+        `• Provider: *${provider}*\n` +
+        `• Email: \`${email}\`\n` +
+        `• Status: Free (siap kirim)\n\n` +
+        `Sender ini bisa kirim 1x per 24 jam.`,
+      { parse_mode: 'Markdown', reply_markup: buildSenderMenuKeyboard() }
     );
-
-    console.log(
-      `[bot] Owner (chatId=${chatId}) mengubah email tujuan -> ${config.whatsappSupportEmail}`
-    );
+    console.log(`[bot] Owner menambah sender: [${provider}] ${email}`);
     return;
   }
 
-  // Hanya proses jika user sedang menunggu nomor
-  if (!isState(chatId, STATES.AWAITING_NUMBER)) {
-    // Jika user mengirim teks acak saat tidak dalam flow, beri panduan.
-    if (!isState(chatId, STATES.AWAITING_REPLY)) {
+  // --- AWAITING_SMTP_REMOVE: owner input ID sender untuk dihapus ---
+  if (isState(chatId, STATES.AWAITING_SMTP_REMOVE)) {
+    const id = text.trim();
+    const removed = senderDb.removeSender(id);
+    if (!removed) {
       await ctx.reply(
-        'Klik *🛠️ Fix* untuk memulai, atau kirim /start.',
+        `❌ Sender dengan ID \`${id}\` tidak ditemukan.\n\nKirim ID yang benar, atau /cancel untuk batal.`,
         { parse_mode: 'Markdown' }
       );
-    } else {
-      await ctx.reply(
-        '⏳ Email banding sudah dikirim. Sedang menunggu balasan dari WhatsApp Support (maks 2 menit). ' +
-          'Mohon tunggu...',
-      );
+      return;
     }
-    return;
-  }
-
-  // --- Validasi nomor ---
-  const validation = validateWhatsAppNumber(text);
-  if (!validation.valid) {
-    await ctx.reply(
-      `⚠️ Nomor tidak valid: ${validation.error}\n\nSilahkan kirim nomor WhatsApp yang benar.`,
-      { parse_mode: 'Markdown' }
-    );
-    return; // tetap di state AWAITING_NUMBER, user bisa kirim ulang
-  }
-
-  const whatsappNumber = validation.normalized;
-
-  // --- Pilih template email random ---
-  const tpl = pickRandomTemplate(whatsappNumber);
-
-  // --- Generate alamat pengirim acak ---
-  // Format: user.<random5>@<SENDER_DOMAIN>  (mis. user.k7f3a@moramails.my.id)
-  const fromEmail = generateFromEmail();
-
-  // --- Kirim email via Resend SDK (NYATA, bukan simulasi) ---
-  await ctx.reply('⏳ Sedang mengirim email banding, mohon tunggu...');
-
-  const sendResult = await sendAppealEmail({
-    from: fromEmail,
-    subject: tpl.subject,
-    body: tpl.body,
-  });
-
-  if (!sendResult.success) {
-    // Gagal kirim -> beri tahu user, tetap di AWAITING_NUMBER agar bisa retry
-    await ctx.reply(
-      `❌ Gagal mengirim email banding.\nError: ${sendResult.error}\n\nSilahkan coba lagi dengan menekan *🛠️ Fix*.`,
-      { parse_mode: 'Markdown' }
-    );
-    // Reset ke IDLE lalu kembali set AWAITING_NUMBER agar bisa langsung retry
     resetSession(chatId);
-    setState(chatId, STATES.AWAITING_NUMBER);
+    await ctx.reply(
+      `🗑️ Sender \`${id}\` berhasil dihapus.`,
+      { parse_mode: 'Markdown', reply_markup: buildSenderMenuKeyboard() }
+    );
+    console.log(`[bot] Owner menghapus sender: ${id}`);
     return;
   }
 
-  // --- Sukses kirim -> pindah ke state AWAITING_REPLY ---
-  setState(chatId, STATES.AWAITING_REPLY, {
-    whatsappNumber,
-    fromEmail,
-    sentAt: Date.now(),
-    lastTemplateIndex: tpl.index,
-  });
+  // --- AWAITING_NUMBER: user kirim nomor WA ---
+  if (isState(chatId, STATES.AWAITING_NUMBER)) {
+    const validation = validateWhatsAppNumber(text);
+    if (!validation.valid) {
+      await ctx.reply(
+        `⚠️ Nomor tidak valid: ${validation.error}\n\nSilahkan kirim nomor WhatsApp yang benar.`,
+        { parse_mode: 'Markdown' }
+      );
+      return;
+    }
+    const whatsappNumber = validation.normalized;
+    setState(chatId, STATES.AWAITING_METHOD, { whatsappNumber });
 
-  await ctx.reply(
-    '✅ Email banding telah dikirim ke WhatsApp Support.\n\n' +
-      '📬 Menunggu balasan... (timeout 2 menit)',
-    { parse_mode: 'Markdown' }
-  );
+    await ctx.reply(
+      `✅ Nomor diterima: \`${whatsappNumber}\`\n\n` +
+        'Pilih *metode pengiriman*:\n' +
+        '• *1️⃣ Metode 1 (Resend)* — alamat acak, lama\n' +
+        '• *2️⃣ Metode 2 (SMTP)* — akun sungguhan, 1x/24 jam per sender',
+      { parse_mode: 'Markdown', reply_markup: buildMethodKeyboard() }
+    );
+    return;
+  }
 
-  console.log(
-    `[bot] Email terkirim: chatId=${chatId}, number=${whatsappNumber}, ` +
-      `from=${fromEmail}, template=#${tpl.index}, resendId=${sendResult.id || '-'}`
-  );
-
-  // --- Mulai monitoring balasan (timeout 2 menit) ---
-  // replyMonitor akan memanggil callback onReply / onTimeout sesuai hasil.
-  replyMonitor
-    .startMonitoring({ chatId, fromEmail })
-    .catch((e) => {
-      console.error('[bot] startMonitoring error:', e);
-    });
+  // --- Default: user kirim teks acak ---
+  if (!isState(chatId, STATES.AWAITING_REPLY) && !isState(chatId, STATES.AWAITING_METHOD)) {
+    await ctx.reply('Klik *🛠️ Fix* untuk memulai, atau kirim /start.', {
+      parse_mode: 'Markdown' });
+  } else if (isState(chatId, STATES.AWAITING_REPLY)) {
+    await ctx.reply(
+      '⏳ Email banding sudah dikirim. Sedang menunggu balasan dari WhatsApp Support (maks 2 menit). Mohon tunggu...'
+    );
+  }
+  // Jika AWAITING_METHOD dan teks bukan tombol metode -> beri panduan
+  if (isState(chatId, STATES.AWAITING_METHOD)) {
+    await ctx.reply(
+      'Silahkan pilih *1️⃣ Metode 1 (Resend)* atau *2️⃣ Metode 2 (SMTP)* di bawah.',
+      { parse_mode: 'Markdown', reply_markup: buildMethodKeyboard() }
+    );
+  }
 });
 
 // =========================================================================
@@ -515,7 +831,7 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 // =========================================================================
-//  Error handler global grammY
+//  Error handler global
 // =========================================================================
 bot.catch((err) => {
   const e = err.error;
@@ -529,21 +845,19 @@ bot.catch((err) => {
 });
 
 // =========================================================================
-//  START BOT + init monitoring
+//  START BOT
 // =========================================================================
 (async () => {
   try {
-    // Inisialisasi mode monitoring balasan (webhook/polling/mock)
     await replyMonitor.initMonitoring();
-
-    // Start polling Telegram (long polling)
     await bot.start({
       onStart: (botInfo) => {
         console.log(`✅ Bot berjalan: @${botInfo.username} (id: ${botInfo.id})`);
         console.log(`   Mode monitoring email: ${config.emailMonitorMode}`);
-        console.log(`   Timeout balasan: ${config.replyTimeoutMs}ms (2 menit)`);
         console.log(`   Domain pengirim: ${config.senderDomain}`);
         console.log(`   Email tujuan: ${config.whatsappSupportEmail}`);
+        console.log(`   Sender SMTP terdaftar: ${senderDb.count()}`);
+        console.log(`   Resend (Metode 1): ${config.resendApiKey ? 'AKTIF' : 'NONAKTIF (tidak ada API key)'}`);
         console.log(
           `   Owner terdaftar: ${config.ownerIds.length > 0 ? config.ownerIds.join(', ') : '(belum di-set)'}`
         );
@@ -554,4 +868,3 @@ bot.catch((err) => {
     process.exit(1);
   }
 })();
-
