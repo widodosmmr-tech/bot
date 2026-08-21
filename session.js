@@ -26,8 +26,15 @@ const sessions = new Map();
 const STATES = Object.freeze({
   IDLE: 'IDLE', // user belum melakukan apa-apa / sudah direset
   AWAITING_NUMBER: 'AWAITING_NUMBER', // menunggu user kirim nomor WA
+  AWAITING_METHOD: 'AWAITING_METHOD', // user sudah input nomor, pilih metode 1/2
   AWAITING_REPLY: 'AWAITING_REPLY', // email sudah dikirim, menunggu balasan
   AWAITING_SET_TO: 'AWAITING_SET_TO', // owner: menunggu input alamat email tujuan baru
+
+  // --- Owner: Kelola Sender SMTP ---
+  AWAITING_SMTP_PROVIDER: 'AWAITING_SMTP_PROVIDER', // owner: pilih provider saat add sender
+  AWAITING_SMTP_EMAIL: 'AWAITING_SMTP_EMAIL', // owner: input email sender
+  AWAITING_SMTP_CRED: 'AWAITING_SMTP_CRED', // owner: input app password / refresh token
+  AWAITING_SMTP_REMOVE: 'AWAITING_SMTP_REMOVE', // owner: pilih ID sender yang akan dihapus
 });
 
 /**
@@ -110,4 +117,3 @@ module.exports = {
   isState,
   resetSession,
 };
-
