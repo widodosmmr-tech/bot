@@ -46,20 +46,36 @@ const config = {
     10
   ),
 
+  // --- SMTP (Metode 2) ---
+  // Path file database sender SMTP (JSON). Berisi daftar akun email pengirim.
+  senderDbPath: process.env.SENDER_DB_PATH || './senders.json',
+
+  // Outlook OAuth2 (opsional, untuk auto-fill clientId/clientSecret saat
+  // owner hanya menyediakan refresh token).
+  outlookClientId: process.env.OUTLOOK_CLIENT_ID || '',
+  outlookClientSecret: process.env.OUTLOOK_CLIENT_SECRET || '',
+
   // --- Logika timeout balasan ---
   // 2 menit (dalam milidetik) - sesuai spesifikasi.
   replyTimeoutMs: 2 * 60 * 1000,
 };
 
-// Validasi minimal: token & API key wajib diisi saat start.
+// Validasi minimal: token wajib diisi saat start.
+// RESEND_API_KEY tidak lagi WAJIB jika owner akan pakai SMTP (Metode 2),
+// tapi jika kosong, Metode 1 (Resend) tidak akan berfungsi.
 function validateConfig() {
   const missing = [];
   if (!config.botToken) missing.push('TELEGRAM_BOT_TOKEN');
-  if (!config.resendApiKey) missing.push('RESEND_API_KEY');
   if (missing.length > 0) {
     throw new Error(
       `Konfigurasi belum lengkap. Missing env vars: ${missing.join(', ')}.\n` +
         `Salin .env.example menjadi .env dan isi nilainya.`
+    );
+  }
+  if (!config.resendApiKey) {
+    console.warn(
+      '⚠️  RESEND_API_KEY belum di-set. Metode 1 (Resend) tidak akan berfungsi.\n' +
+        '    Owner bisa pakai Metode 2 (SMTP) — tambah sender via menu "📨 Kelola Sender".'
     );
   }
 }
