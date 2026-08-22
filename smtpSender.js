@@ -5,20 +5,24 @@
  *
  * Mendukung 4 provider:
  *   - Gmail   : smtp.gmail.com:465 (SSL) — app password
- *   - Yahoo   : smtp.mail.yahoo.com:465 (SSL) — app password
+ *   - Yahoo   : smtp.mail.yahoo.com:465 (SSL) / 587 (STARTTLS) — app password
  *   - Zoho    : smtp.zoho.com:465 (SSL) — app password
  *   - Outlook : smtp.office365.com:587 (STARTTLS) — OAuth 2.0 (XOAUTH2)
+ *
+ * PENTING TENTANG YAHOO:
+ *   Yahoo punya aturan ketat: alamat "From" WAJIB = alamat Yahoo Mail
+ *   pengirim. Jika beda → error "550 Request failed; Mailbox unavailable".
+ *   Juga firewall Yahoo ketat; kadang port 465 SSL ditolak, perlu fallback
+ *   ke port 587 STARTTLS. Modul ini otomatis mencoba fallback.
  *
  * PENTING TENTANG OUTLOOK:
  *   Basic auth (username + password) untuk SMTP Office 365 SUDAH TIDAK
  *   BERFUNGSI (deprecated Microsoft). Wajib pakai OAuth 2.0 dengan
  *   SASL XOAUTH2. nodemailer mendukung ini secara native via:
  *     auth: { type: 'OAuth2', user, refreshToken, ... }
- *   Scope yang diperlukan: https://outlook.office.com/SMTP.Send + offline_access
- *   Refresh token digunakan untuk auto-obtain access token; nodemailer
- *   menangani refresh otomatis.
+ *   Scope: https://outlook.office.com/SMTP.Send + offline_access
  *
- * Subject email DIKOSONGKAN (sama seperti metode Resend) sesuai permintaan.
+ * Subject email DIKOSONGKAN sesuai permintaan.
  * =========================================================================
  */
 const nodemailer = require('nodemailer');
@@ -26,85 +30,65 @@ const nodemailer = require('nodemailer');
 // =========================================================================
 //  Konfigurasi SMTP per provider
 // =========================================================================
-//  Untuk Gmail/Yahoo/Zoho: autentikasi user + app password (basic, tapi
-//  didukung karena ini IMAP/SMTP AUTH app-specific, bukan "less secure apps").
-//  Untuk Outlook: OAuth2 (refreshToken) — nodemailer handle token refresh.
-// =========================================================================
 const SMTP_CONFIGS = {
   gmail: {
     host: 'smtp.gmail.com',
     port: 465,
     secure: true, // SSL
     authType: 'basic', // user + app password
+    // Fallback config jika port utama gagal
+    fallback: { host: 'smtp.gmail.com', port: 587, secure: false },
   },
   yahoo: {
     host: 'smtp.mail.yahoo.com',
     port: 465,
-    secure: true,
+    secure: true, // SSL
     authType: 'basic',
+    // Yahoo sering bermasalah dengan 465; fallback ke 587 STARTTLS
+    fallback: { host: 'smtp.mail.yahoo.com', port: 587, secure: false },
   },
   zoho: {
     host: 'smtp.zoho.com',
     port: 465,
     secure: true,
     authType: 'basic',
+    fallback: { host: 'smtp.zoho.com', port: 587, secure: false },
   },
   outlook: {
     host: 'smtp.office365.com',
     port: 587,
     secure: false, // STARTTLS
-    authType: 'oauth2', // OAuth 2.0 XOAUTH2
+    authType: 'oauth2',
+    fallback: null, // Outlook hanya 587 STARTTLS
   },
 };
 
+// Timeout untuk verify (tidak hang lama)
+const VERIFY_TIMEOUT_MS = 20000; // 20 detik
+const SEND_TIMEOUT_MS = 30000; // 30 detik
+
 /**
  * Bangun object auth nodemailer sesuai tipe provider.
- *
- * @param {string} provider
- * @param {string} email
- * @param {string} credential - app password (gmail/yahoo/zoho) | refresh token (outlook)
- * @returns {object} auth object untuk nodemailer
  */
 function buildAuth(provider, email, credential) {
   const cfg = SMTP_CONFIGS[provider];
   if (!cfg) throw new Error(`Provider tidak dikenal: ${provider}`);
 
   if (cfg.authType === 'oauth2') {
-    // Outlook: OAuth2 via refresh token.
-    // nodemailer akan auto-refresh access token menggunakan refreshToken.
-    // clientId & clientId opsional jika refresh token sudah berisi info,
-    // tapi nodemailer memerlukan clientId untuk OAuth2 flow. Untuk Outlook
-    // consumer, owner perlu mendaftarkan app di Azure & menyediakan clientId
-    // + clientSecret + refreshToken. Di sini kita terima semua via credential
-    // yang bisa berformat JSON: {"clientId":"...","clientSecret":"...","refreshToken":"..."}
-    // ATAU owner bisa set via env OUTLOOK_CLIENT_ID / OUTLOOK_CLIENT_SECRET.
     return buildOutlookAuth(credential, email);
   }
 
-  // Basic auth: user + app password
-  return {
-    user: email,
-    pass: credential,
-  };
+  return { user: email, pass: credential };
 }
 
 /**
  * Build auth OAuth2 untuk Outlook.
- *
- * Credential bisa berupa:
- *   1. JSON string: {"clientId":"...","clientSecret":"...","refreshToken":"..."}
- *   2. Hanya refresh token (string) -> clientId/clientSecret diambil dari env.
- *
- * @param {string} credential
- * @param {string} email
- * @returns {object} auth OAuth2 untuk nodemailer
  */
 function buildOutlookAuth(credential, email) {
   let clientId = process.env.OUTLOOK_CLIENT_ID || '';
   let clientSecret = process.env.OUTLOOK_CLIENT_SECRET || '';
   let refreshToken = '';
 
-  // Coba parse sebagai JSON dulu
   try {
     const parsed = JSON.parse(credential);
     if (parsed && typeof parsed === 'object') {
@@ -113,7 +97,6 @@ function buildOutlookAuth(credential, email) {
       refreshToken = parsed.refreshToken || '';
     }
   } catch (e) {
-    // Bukan JSON -> anggap sebagai refresh token mentah
     refreshToken = String(credential).trim();
   }
 
@@ -127,22 +110,36 @@ function buildOutlookAuth(credential, email) {
     clientId,
     clientSecret,
     refreshToken,
-    // accessToken akan di-generate otomatis oleh nodemailer
-    // scope default nodemailer untuk Outlook sudah mencakup SMTP.Send
   };
 }
 
 /**
+ * Bangun transporter nodemailer dari config + auth.
+ * @param {object} cfg - SMTP_CONFIGS entry atau fallback
+ * @param {object} auth - auth object
+ * @param {number} timeoutMs - connection timeout
+ */
+function buildTransporter(cfg, auth, timeoutMs) {
+  const options = {
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    auth,
+    connectionTimeout: timeoutMs,
+    greetingTimeout: timeoutMs,
+    socketTimeout: timeoutMs,
+  };
+  // Untuk port non-secure (587), aktifkan STARTTLS upgrade
+  if (!cfg.secure) {
+    options.requireTLS = true;
+  }
+  return nodemailer.createTransport(options);
+}
+
+/**
  * Kirim email via SMTP.
+ * Otomatis coba fallback config jika config utama gagal (khusus Yahoo dll).
  *
- * @param {object} params
- * @param {string} params.provider  - gmail | yahoo | zoho | outlook
- * @param {string} params.email     - alamat pengirim
- * @param {string} params.credential - app password | refresh token (+ optional JSON)
- * @param {string} params.to        - alamat tujuan
- * @param {string} params.subject   - subject (akan dikosongkan)
- * @param {string} params.body      - isi email (plain text)
- * @param {string} [params.replyTo] - alamat reply-to (default = email pengirim)
  * @returns {Promise<{ success: boolean, id?: string, error?: string }>}
  */
 async function sendViaSMTP({ provider, email, credential, to, subject, body, replyTo }) {
@@ -165,47 +162,43 @@ async function sendViaSMTP({ provider, email, credential, to, subject, body, rep
     return { success: false, error: e.message };
   }
 
-  const transporter = nodemailer.createTransport({
-    host: cfg.host,
-    port: cfg.port,
-    secure: cfg.secure,
-    auth,
-  });
+  // Coba config utama, lalu fallback jika ada
+  const configs = [cfg];
+  if (cfg.fallback) configs.push({ ...cfg.fallback, authType: cfg.authType });
 
-  try {
-    const info = await transporter.sendMail({
-      from: email,
-      to,
-      // Subject DIKOSONGKAN (sama seperti metode Resend).
-      subject: '',
-      text: body,
-      replyTo: replyTo || email,
-    });
+  let lastError = '';
 
-    return {
-      success: true,
-      id: info.messageId || null,
-    };
-  } catch (err) {
-    console.error('[smtpSender] SMTP send error:', err.message);
-    return {
-      success: false,
-      error: err.message || 'Gagal mengirim email via SMTP.',
-    };
-  } finally {
+  for (const c of configs) {
+    const transporter = buildTransporter(c, auth, SEND_TIMEOUT_MS);
     try {
+      // PENTING: from WAJIB = email pengirim (terutama Yahoo)
+      const info = await transporter.sendMail({
+        from: email,
+        to,
+        subject: '', // dikosongkan sesuai permintaan
+        text: body,
+        replyTo: replyTo || email,
+      });
       transporter.close();
-    } catch (e) {
-      // ignore
+      return { success: true, id: info.messageId || null };
+    } catch (err) {
+      lastError = err.message || 'Gagal mengirim email via SMTP.';
+      console.error(`[smtpSender] SMTP send error (${c.host}:${c.port}):`, lastError);
+      try { transporter.close(); } catch (e) {}
+      // Jika masih ada config fallback, lanjut loop
     }
   }
+
+  return { success: false, error: lastError };
 }
 
 /**
  * Verifikasi koneksi SMTP tanpa mengirim email (test credential).
- * Dipakai saat owner menambah sender untuk memastikan credential valid.
+ * Dipakai saat owner menambah sender untuk memastikan credential valid
+ * SEBELUM disimpan ke database.
  *
- * @param {object} params - sama dengan sendViaSMTP (tanpa to/subject/body)
+ * Otomatis coba fallback config.
+ *
  * @returns {Promise<{ success: boolean, error?: string }>}
  */
 async function verifySMTP({ provider, email, credential }) {
@@ -213,6 +206,9 @@ async function verifySMTP({ provider, email, credential }) {
   const cfg = SMTP_CONFIGS[prov];
   if (!cfg) {
     return { success: false, error: `Provider tidak dikenal: ${provider}` };
+  }
+  if (!email || !credential) {
+    return { success: false, error: 'Email & credential wajib diisi.' };
   }
 
   let auth;
@@ -222,25 +218,25 @@ async function verifySMTP({ provider, email, credential }) {
     return { success: false, error: e.message };
   }
 
-  const transporter = nodemailer.createTransport({
-    host: cfg.host,
-    port: cfg.port,
-    secure: cfg.secure,
-    auth,
-  });
+  const configs = [cfg];
+  if (cfg.fallback) configs.push({ ...cfg.fallback, authType: cfg.authType });
 
-  try {
-    await transporter.verify();
-    return { success: true };
-  } catch (err) {
-    return { success: false, error: err.message || 'Verifikasi SMTP gagal.' };
-  } finally {
+  let lastError = '';
+
+  for (const c of configs) {
+    const transporter = buildTransporter(c, auth, VERIFY_TIMEOUT_MS);
     try {
+      await transporter.verify();
       transporter.close();
-    } catch (e) {
-      // ignore
+      return { success: true };
+    } catch (err) {
+      lastError = err.message || 'Verifikasi SMTP gagal.';
+      console.error(`[smtpSender] verify error (${c.host}:${c.port}):`, lastError);
+      try { transporter.close(); } catch (e) {}
     }
   }
+
+  return { success: false, error: lastError };
 }
 
 module.exports = {
@@ -248,4 +244,3 @@ module.exports = {
   sendViaSMTP,
   verifySMTP,
 };
-
