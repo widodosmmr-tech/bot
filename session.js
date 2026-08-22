@@ -52,6 +52,10 @@ function getSession(chatId) {
       sentAt: null,
       replyTimer: null,
       lastTemplateIndex: null,
+      // Track ID pesan bot terakhir agar bisa dihapus saat kirim pesan baru (chat rapi)
+      lastBotMessageIds: [],
+      // Track ID pesan instruksi keyboard sebelumnya agar bisa dihapus
+      lastKeyboardMessageIds: [],
     });
   }
   return sessions.get(key);
@@ -104,8 +108,44 @@ function resetSession(chatId) {
       clearTimeout(session.replyTimer);
       session.replyTimer = null;
     }
+    // Bersihkan tracking pesan (tidak dihapus dari Telegram di sini —
+    // pemanggil bertanggung jawab menghapus pesan via consumeBotMessages)
+    session.lastBotMessageIds = [];
+    session.lastKeyboardMessageIds = [];
     sessions.delete(key);
   }
+}
+
+/**
+ * Catat ID pesan bot yang baru dikirim agar bisa dihapus nanti (chat rapi).
+ * Maksimal simpan 10 ID terakhir agar tidak memory bengkak.
+ * @param {number|string} chatId
+ * @param {number} messageId - ID pesan Telegram yang akan dilacak
+ */
+function trackBotMessage(chatId, messageId) {
+  if (!messageId) return;
+  const session = getSession(chatId);
+  if (!Array.isArray(session.lastBotMessageIds)) {
+    session.lastBotMessageIds = [];
+  }
+  session.lastBotMessageIds.push(messageId);
+  // Batasi hanya 10 ID terakhir
+  if (session.lastBotMessageIds.length > 10) {
+    session.lastBotMessageIds = session.lastBotMessageIds.slice(-10);
+  }
+}
+
+/**
+ * Ambil & hapus daftar ID pesan bot terakhir untuk chat ini.
+ * Dipanggil saat akan menghapus pesan lama sebelum kirim pesan baru.
+ * @param {number|string} chatId
+ * @returns {number[]} array message ID yang harus dihapus
+ */
+function consumeBotMessages(chatId) {
+  const session = getSession(chatId);
+  const ids = Array.isArray(session.lastBotMessageIds) ? session.lastBotMessageIds : [];
+  session.lastBotMessageIds = [];
+  return ids;
 }
 
 module.exports = {
@@ -116,4 +156,6 @@ module.exports = {
   getState,
   isState,
   resetSession,
+  trackBotMessage,
+  consumeBotMessages,
 };
