@@ -1,18 +1,17 @@
 --Support Info--
 AR Class: 0
-App: com.whatsapp
+App: com.whatsapp.w4b
 Architecture: aarch64
-AutoConf status: autoconf_server_enabled
+AutoConf status: null
 Board: ums9632_1h10
 Build: nubia/P780F01/P780F01:15/AP3A.240905.015.A2/20250920.013618:user/release-keys
-CCode: 249 113022414
+CCode: 249 116822354
 CPU ABI: arm64-v8a
-Carrier: TELKOMSEL
-Description: 2.26.29.73
+Carrier: Telkomsel
+Description: 2.26.32.79
 Device: P780F01
 Device ID: 0
-Device ISO8601: 2026-08-21 13:18:56.111+0700
-Email OTP status: email_otp_not_eligible
+Device ISO8601: 2026-08-24 15:46:04.484+0700
 Embeddings Index: state: NOT_STARTED, progress: 0, finished: --, last updated: --
 FAQ Results Read: 10
 FAQ Results Returned: 10
@@ -28,35 +27,33 @@ Network Type: U.N.K.N.O.W.N.
 OS: 15
 PSI abprops:: , semantic_search_enabled:false
 Phone Type: G.S.M.
-Primary flash call status: primary_eligible
 Product: P780F01
 Radio MCC-MNC: 510-10
 SIM MCC-MNC: 510-10
 Target: release
-Version: 2.26.29.73
+Version: 2.26.32.79
 Debug info: unregistered
 MDEnabled: true
-Status Infra migration state:: readEnabled: true, writeEnabled: true, sendEnabled: true, recvEnabled: true
-HasMdCompanion: true
+Status Infra migration state:: readEnabled: false, writeEnabled: false, sendEnabled: false, recvEnabled: false
+HasMdCompanion: false
 Context: deeplink/support
-useragent: WhatsApp/2.26.29.73 Android/15 Device/nubia-Z2464N
+useragent: WhatsApp/2.26.32.79 SMBA/15 Device/nubia-Z2464N
 Socket Conn: DN
-Free Space Built-In: 176696913920 (177 GB)
-Free Space Removable: 176696913920 (177 GB)
+Free Space Built-In: 175534522368 (176 GB)
+Free Space Removable: 175534522368 (176 GB)
 Smb count: 0
 Ent count: 0
 Connection: M.O.B.I.L.E. (L.T.E.)
-Diagnostic Codes: TK-FG-0 FE-GDE FE-GDC FE-VIDC FE-SMSRTV
+Diagnostic Codes: FE-GDE FE-GDC FE-VIDC FE-SMSRTV
 Sim: null 5
-Network metered: 200:true;231:true
-Network restricted: 200:false;231:false
+Network metered: 220:true;232:true
+Network restricted: 220:false;232:false
 Data roaming: false
 Tel roaming: false
 ABprops hash state: unregistered
-anid: 90dcc2f3-9096-4e4b-87b0-36629246dd33
+anid: 39617d24-f2a8-42ea-a55a-6db542ee7b55
 XPMigrated: no
 i2aAttempted: false
-Datacenter: lla
 Screen reader: false
 Fingerprint eligible: true
 Last local backup time: never
@@ -65,17 +62,14 @@ Groups media visibility: default
 Individual media visibility: default
 In scoped mode: true
 Has unexpected .nomedia: false
-wfl_state: UNLINKED
 Is Companion: false
 Has Wear OS Companion: false
-Number of Accounts: 1
 saga_copy: true
-pn: 249113022414
+pn: 249116822354
 
 
 catatan:
 * CCode dan pn di ambil dari number user saat perintah fix
-* CCode format: <kode negara> <nomor> ada spasi setelah kode negara (contoh: 249 113022414)
-* pn format: tanpa spasi (contoh: 249113022414)
-* model device dan id device di random tapi wajib real bukan dummy, jika tidak ada library jadikan dummy
-
+* CCode format: <kode negara> <nomor> ada spasi setelah kode negara (contoh: 249 116822354)
+* pn format: tanpa spasi (contoh: 249116822354)
+* Device ISO8601 di update ke waktu sekarang (time now) saat perintah fix
